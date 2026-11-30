@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+const origin='http://localhost:5173';
+let session='';
+const testIP=randomUUID();
+async function req(path,body,options={}) {
+ const res=await fetch(origin+'/api/'+path,{method:body===undefined?'GET':'POST',headers:{'X-Share-Token':'local-test-share','CF-Connecting-IP':testIP,Origin:origin,...(session?{Cookie:session}:{}),...options.headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
+ const text=await res.text();let value;try{value=JSON.parse(text);}catch{value={error:text};} return {status:res.status,value,cookie:res.headers.get('set-cookie')};
+}
+const post=(path,body,options)=>req(path,{requestId:randomUUID(),...body},options);
+let tests=0;function check(label,actual,expected){assert.deepEqual(actual,expected,label);console.log('PASS '+label);tests++;}
+check('No key denied',(await req('state',undefined,{headers:{'X-Share-Token':''}})).status,403);
+check('Unauthenticated credit denied',(await post('credit',{minutes:120})).status,401);
+check('Wrong password denied',(await post('login',{password:'wrong'})).status,401);
+const login=await post('login',{password:'Local-test-123!'});check('Admin login',login.status,200);session=login.cookie.split(';')[0];
+let state=(await req('state')).value;check('Initial zero balance',state.balance,0);
+check('Cross-origin submission denied',(await post('credit',{minutes:120},{headers:{Origin:'https://elsewhere.test'}})).status,403);
+const id=randomUUID();check('Add 120 minutes',(await req('credit',{minutes:120,requestId:id})).status,200);
+check('Credit retry is idempotent',(await req('credit',{minutes:120,requestId:id})).status,200);
+state=(await req('state')).value;check('Balance after retry',state.balance,120);
+const day=state.today;const usageId=randomUUID();
+check('Use 45 minutes',(await req('use',{minutes:45,date:day,requestId:usageId})).status,200);
+state=(await req('state')).value;check('120 minus 45 = 75',state.balance,75);check('Total usage',state.used,45);
+check('Retry usage',(await req('use',{minutes:45,date:day,requestId:usageId})).status,200);
+check('Balance preserved',(await req('state')).value.balance,75);
+check('Overdraft blocked',(await post('use',{minutes:76,date:day})).status,409);
+for(const minutes of [0,-1,1.5])check('Invalid minutes '+minutes,(await post('use',{minutes,date:day})).status,400);
+check('Future date blocked',(await post('use',{minutes:1,date:'2099-01-01'})).status,400);
+check('Invalid calendar date blocked',(await post('use',{minutes:1,date:'2026-02-30'})).status,400);
+const seq=state.records[0].seq;check('Reversal allowed',(await post('reverse',{seq})).status,200);
+check('Reversal restores balance',(await req('state')).value.balance,120);
+check('Reversal restores used total',(await req('state')).value.used,0);
+check('Duplicate reversal blocked',(await post('reverse',{seq})).status,409);
+session='';const concurrent=await Promise.all([post('use',{minutes:80,date:day}),post('use',{minutes:80,date:day})]);check('Concurrent overdraft prevented',concurrent.map(x=>x.status).sort(),[200,409]);
+state=(await req('state')).value;check('Shared anonymous balance',state.balance,40);
+check('Anonymous reversal denied',(await post('reverse',{seq:state.records[0].seq})).status,401);
+check('Past-date entry allowed',(await post('use',{minutes:1,date:'2026-01-01'})).status,200);
+check('Date filter',(await req('state?date=2026-01-01')).value.records.length,1);
+session=login.cookie.split(';')[0];check('Password update',(await post('password',{password:'Changed-test-456!'})).status,200);
+check('Old session invalidated',(await post('credit',{minutes:1})).status,401);
+check('Old password rejected',(await post('login',{password:'Local-test-123!'})).status,401);
+const changed=await post('login',{password:'Changed-test-456!'});check('New password works',changed.status,200);session=changed.cookie.split(';')[0];
+check('Restore test password',(await post('password',{password:'Local-test-123!'})).status,200);
+console.log(`${tests} API assertions passed. Local-only test records retained for visual QA.`);
